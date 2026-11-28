@@ -35,8 +35,8 @@ final class OverlayWindow: NSWindow {
         isReleasedWhenClosed = false
         animationBehavior = .none
         level = .normal
-        // Every space, not in Mission Control / Cmd-` cycling; NOT in full-screen spaces.
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        // Every Space; hidden in Mission Control; not in Cmd-` cycling or full-screen Spaces.
+        collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
         setFrame(screen.frame, display: false)
     }
     override var canBecomeKey: Bool { false }
@@ -131,8 +131,12 @@ final class Dimmer {
         lastState = state
 
         guard let anchor = state.anchor else {
-            // Active app has no visible window (e.g. clicked the desktop) → don't dim.
-            overlays.forEach { $0.window.orderOut(nil) }
+            // Finder with no window = the desktop was clicked → don't dim.
+            // Other window-less apps (Raycast, Spotlight, menu-bar popovers…) → keep the
+            // current state instead of flashing the overlay off and on.
+            if app.bundleIdentifier == "com.apple.finder" {
+                overlays.forEach { $0.window.orderOut(nil) }
+            }
             return
         }
         for (i, o) in overlays.enumerated() {
