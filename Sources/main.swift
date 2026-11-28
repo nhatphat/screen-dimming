@@ -7,6 +7,9 @@
 
 import AppKit
 import ServiceManagement
+import os
+
+private let log = Logger(subsystem: "local.screendimmer", category: "dimmer")
 
 // MARK: - Settings
 
@@ -55,11 +58,13 @@ final class Dimmer {
     private struct State: Equatable {
         var anchor: CGWindowID?        // overlays sit directly below this window
         var hiddenScreens: Set<Int>    // indices of screens taken over by a full-screen window
+        var currentAnchorVisible: Bool // is the window we're anchored to still on screen?
     }
 
     private var overlays: [(window: OverlayWindow, cgFrame: CGRect)] = []
     private var timer: Timer?
     private var lastState: State?
+    private var currentAnchor: CGWindowID?   // window the overlays are ordered below right now
     private let myPID = ProcessInfo.processInfo.processIdentifier
 
     private(set) var isRunning = false
@@ -92,6 +97,7 @@ final class Dimmer {
         overlays.forEach { $0.window.orderOut(nil) }
         overlays.removeAll()
         lastState = nil
+        currentAnchor = nil
     }
 
     func setOpacity(_ value: Double) {
@@ -119,6 +125,7 @@ final class Dimmer {
             return (w, cg)
         }
         lastState = nil
+        currentAnchor = nil
     }
 
     private func update(force: Bool) {
@@ -129,19 +136,29 @@ final class Dimmer {
         let state = computeState(for: app.processIdentifier)
         if !force && state == lastState { return }
         lastState = state
+        log.notice("""
+            apply: app=\(app.bundleIdentifier ?? "?", privacy: .public) \
+            anchor=\(state.anchor.map(String.init) ?? "nil", privacy: .public) \
+            hidden=\(state.hiddenScreens.sorted().description, privacy: .public) \
+            currentVisible=\(state.currentAnchorVisible, privacy: .public)
+            """)
 
         // Full-screen Spaces are never dimmed, whatever app macOS reports as active.
         for i in state.hiddenScreens { overlays[i].window.orderOut(nil) }
 
         guard let anchor = state.anchor else {
-            // Finder with no window = the desktop was clicked → don't dim.
-            // Other window-less apps (Raycast, Spotlight, menu-bar popovers…) → keep the
-            // current state instead of flashing the overlay off and on.
-            if app.bundleIdentifier == "com.apple.finder" {
+            // The active app has no window on this Space.
+            // • Launchers / menu-bar popovers (Raycast, Spotlight…) over the window we're
+            //   anchored to → keep the current state, avoiding a flash.
+            // • Desktop clicked (Finder), or we moved to another Space so the anchor is gone
+            //   → nothing here is active, so don't dim anything.
+            if app.bundleIdentifier == "com.apple.finder" || !state.currentAnchorVisible {
                 overlays.forEach { $0.window.orderOut(nil) }
+                currentAnchor = nil
             }
             return
         }
+        currentAnchor = anchor
         for (i, o) in overlays.enumerated() where !state.hiddenScreens.contains(i) {
             o.window.order(.below, relativeTo: Int(anchor))
         }
@@ -152,7 +169,7 @@ final class Dimmer {
     private func computeState(for pid: pid_t) -> State {
         guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                    kCGNullWindowID) as? [[String: Any]] else {
-            return State(anchor: nil, hiddenScreens: [])
+            return State(anchor: nil, hiddenScreens: [], currentAnchorVisible: false)
         }
         // Normal-level, visible windows, ordered front-to-back (our own overlays excluded).
         let wins: [WinInfo] = raw.compactMap { info in
@@ -166,6 +183,8 @@ final class Dimmer {
             return WinInfo(id: num, pid: p, bounds: rect)
         }
 
+        let currentVisible = currentAnchor.map { a in wins.contains { $0.id == a } } ?? false
+
         // A screen fully covered by any window is a full-screen Space → leave it alone.
         // (Checked for every app: after Mission Control / Space switches the "active app"
         // can still be the one from the previous Space.)
@@ -177,7 +196,7 @@ final class Dimmer {
 
         // Front-most real window of the active app.
         guard var idx = wins.firstIndex(where: { $0.pid == pid && $0.bounds.width > 40 && $0.bounds.height > 40 }) else {
-            return State(anchor: nil, hiddenScreens: hidden)
+            return State(anchor: nil, hiddenScreens: hidden, currentAnchorVisible: currentVisible)
         }
         // Walk down through windows of the same app that enclose it (full-screen toolbar strip,
         // sheets, child windows) so the overlay goes below the whole window, not between its parts.
@@ -186,7 +205,7 @@ final class Dimmer {
               wins[idx + 1].bounds.insetBy(dx: -2, dy: -2).contains(wins[idx].bounds) {
             idx += 1
         }
-        return State(anchor: wins[idx].id, hiddenScreens: hidden)
+        return State(anchor: wins[idx].id, hiddenScreens: hidden, currentAnchorVisible: currentVisible)
     }
 }
 
