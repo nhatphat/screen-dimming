@@ -54,10 +54,29 @@ To update, `git pull` and run `./build.sh` again.
 ScreenDimmer places one borderless, click-through, semi-transparent black window on each
 display, at the normal window level. Whenever the active app or its front window changes,
 the overlay is re-ordered to sit **directly below** that window, so everything beneath it
-appears dimmed. The front window is found with `CGWindowListCopyWindowInfo`, which is why no
-extra permissions are needed.
+appears dimmed.
 
-When you click the desktop (no active window), dimming is temporarily hidden.
+- **Front window** — found with `CGWindowListCopyWindowInfo`. Windows that enclose it from the
+  same app (full-screen toolbar strips, sheets) are treated as one window.
+- **Spaces** — the overlay follows the active Space, and the WindowServer Spaces API
+  (`SkyLight`, the same private API used by Hammerspoon's `hs.spaces` and yabai) tells it
+  which Space each display shows and which Space a window is on. Full-screen Spaces are never
+  dimmed, and other desktops (including their Mission Control previews) stay undimmed. If the
+  API is ever unavailable, it falls back to window-geometry heuristics.
+- **Self-correcting** — every 0.25 s it checks the real window stacking and re-orders the
+  overlay if a Space switch pushed it out of place.
+- When you click the desktop, or the active app has no window on the current Space, dimming
+  is hidden until you focus a window.
+
+Neither API needs Accessibility or Screen Recording permission.
+
+### Troubleshooting
+
+Each change of state is logged. To see what the app decided:
+
+```sh
+/usr/bin/log show --last 5m --predicate 'subsystem == "local.screendimmer"' --style compact
+```
 
 ## Uninstall
 
