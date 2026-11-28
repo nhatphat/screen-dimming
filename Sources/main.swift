@@ -91,8 +91,9 @@ final class OverlayWindow: NSWindow {
         isReleasedWhenClosed = false
         animationBehavior = .none
         level = .normal
-        // Every Space; hidden in Mission Control; not in Cmd-` cycling or full-screen Spaces.
-        collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+        // Lives on one Space and follows the active one (so other desktops and their Mission
+        // Control previews aren't dimmed); hidden in Mission Control; not in Cmd-` cycling.
+        collectionBehavior = [.moveToActiveSpace, .transient, .ignoresCycle]
         setFrame(screen.frame, display: false)
     }
     override var canBecomeKey: Bool { false }
@@ -112,6 +113,8 @@ final class Dimmer {
         var anchor: CGWindowID?        // overlays sit directly below this window
         var hiddenScreens: Set<Int>    // indices of screens taken over by a full-screen window
         var currentAnchorVisible: Bool // is the window we're anchored to still on screen?
+        var misplaced: Bool            // overlays not where they should be (e.g. a Space switch
+                                       // pushed them above the anchor) → re-apply
     }
 
     private var overlays: [(window: OverlayWindow, cgFrame: CGRect, uuid: String?)] = []
@@ -187,13 +190,14 @@ final class Dimmer {
         if app.processIdentifier == myPID { return }   // keep current state
 
         let state = computeState(for: app.processIdentifier)
-        if !force && state == lastState { return }
+        if !force && state == lastState && !state.misplaced { return }
         lastState = state
         log.notice("""
             apply: app=\(app.bundleIdentifier ?? "?", privacy: .public) \
             anchor=\(state.anchor.map(String.init) ?? "nil", privacy: .public) \
             hidden=\(state.hiddenScreens.sorted().description, privacy: .public) \
-            currentVisible=\(state.currentAnchorVisible, privacy: .public)
+            currentVisible=\(state.currentAnchorVisible, privacy: .public) \
+            misplaced=\(state.misplaced, privacy: .public)
             """)
 
         // Full-screen Spaces are never dimmed, whatever app macOS reports as active.
@@ -213,6 +217,8 @@ final class Dimmer {
         }
         currentAnchor = anchor
         for (i, o) in overlays.enumerated() where !state.hiddenScreens.contains(i) {
+            // Still sitting on the Space we left → take it off so it reappears on this one.
+            if o.window.isVisible && !o.window.isOnActiveSpace { o.window.orderOut(nil) }
             o.window.order(.below, relativeTo: Int(anchor))
         }
     }
@@ -222,7 +228,7 @@ final class Dimmer {
     private func computeState(for pid: pid_t) -> State {
         guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                    kCGNullWindowID) as? [[String: Any]] else {
-            return State(anchor: nil, hiddenScreens: [], currentAnchorVisible: false)
+            return State(anchor: nil, hiddenScreens: [], currentAnchorVisible: false, misplaced: false)
         }
         // Normal-level, visible windows, ordered front-to-back (our own overlays excluded).
         let wins: [WinInfo] = raw.compactMap { info in
@@ -264,7 +270,7 @@ final class Dimmer {
         guard var idx = wins.firstIndex(where: {
             $0.pid == pid && $0.bounds.width > 40 && $0.bounds.height > 40 && onCurrentSpace($0.id)
         }) else {
-            return State(anchor: nil, hiddenScreens: hidden, currentAnchorVisible: currentVisible)
+            return State(anchor: nil, hiddenScreens: hidden, currentAnchorVisible: currentVisible, misplaced: false)
         }
         // Walk down through windows of the same app that enclose it (full-screen toolbar strip,
         // sheets, child windows) so the overlay goes below the whole window, not between its parts.
@@ -273,7 +279,26 @@ final class Dimmer {
               wins[idx + 1].bounds.insetBy(dx: -2, dy: -2).contains(wins[idx].bounds) {
             idx += 1
         }
-        return State(anchor: wins[idx].id, hiddenScreens: hidden, currentAnchorVisible: currentVisible)
+        let anchor = wins[idx].id
+
+        // Verify the real stacking order: every active overlay must be on screen and below the
+        // anchor; overlays of full-screen displays must be off screen.
+        var position: [CGWindowID: Int] = [:]
+        for (i, info) in raw.enumerated() {
+            if let n = info[kCGWindowNumber as String] as? CGWindowID { position[n] = i }
+        }
+        var misplaced = false
+        if let anchorPos = position[anchor] {
+            for (i, o) in overlays.enumerated() {
+                let pos = position[CGWindowID(o.window.windowNumber)]
+                if hidden.contains(i) {
+                    if pos != nil { misplaced = true }
+                } else if pos == nil || pos! < anchorPos {
+                    misplaced = true
+                }
+            }
+        }
+        return State(anchor: anchor, hiddenScreens: hidden, currentAnchorVisible: currentVisible, misplaced: misplaced)
     }
 }
 
