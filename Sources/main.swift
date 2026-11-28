@@ -51,9 +51,15 @@ final class OverlayWindow: NSWindow {
 
 @MainActor
 final class Dimmer {
-    private var overlays: [OverlayWindow] = []
+    /// What the overlays should currently look like; re-applied only when it changes.
+    private struct State: Equatable {
+        var anchor: CGWindowID?        // overlays sit directly below this window
+        var hiddenScreens: Set<Int>    // indices of screens taken over by a full-screen window
+    }
+
+    private var overlays: [(window: OverlayWindow, cgFrame: CGRect)] = []
     private var timer: Timer?
-    private var lastFrontWindowID: CGWindowID?
+    private var lastState: State?
     private let myPID = ProcessInfo.processInfo.processIdentifier
 
     private(set) var isRunning = false
@@ -69,7 +75,8 @@ final class Dimmer {
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
-        // Catches window switches inside the same app (Cmd-`, clicking another window).
+        // Catches window switches inside the same app (Cmd-`, clicking another window)
+        // and windows entering/leaving full screen.
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.update(force: false) }
         }
@@ -82,30 +89,36 @@ final class Dimmer {
         timer?.invalidate(); timer = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
-        overlays.forEach { $0.orderOut(nil) }
+        overlays.forEach { $0.window.orderOut(nil) }
         overlays.removeAll()
-        lastFrontWindowID = nil
+        lastState = nil
     }
 
     func setOpacity(_ value: Double) {
-        overlays.forEach { $0.apply(opacity: value) }
+        overlays.forEach { $0.window.apply(opacity: value) }
     }
 
     @objc private func screensChanged() { rebuildOverlays(); update(force: true) }
     @objc private func forceUpdate() {
-        // Activation raises the app's windows asynchronously; re-check shortly after too.
+        // Activation / Space switches settle asynchronously; re-check shortly after too.
         update(force: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.update(force: true) }
+        for delay in [0.08, 0.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.update(force: true) }
+        }
     }
 
     private func rebuildOverlays() {
-        overlays.forEach { $0.orderOut(nil) }
-        overlays = NSScreen.screens.map {
-            let w = OverlayWindow(screen: $0)
+        overlays.forEach { $0.window.orderOut(nil) }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        overlays = NSScreen.screens.map { screen in
+            let w = OverlayWindow(screen: screen)
             w.apply(opacity: Settings.opacity)
-            return w
+            // CGWindowList uses top-left origin coordinates relative to the primary screen.
+            let f = screen.frame
+            let cg = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+            return (w, cg)
         }
-        lastFrontWindowID = nil
+        lastState = nil
     }
 
     private func update(force: Bool) {
@@ -113,35 +126,64 @@ final class Dimmer {
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
         if app.processIdentifier == myPID { return }   // keep current state
 
-        let front = frontWindowID(of: app.processIdentifier)
-        if !force && front == lastFrontWindowID { return }
-        lastFrontWindowID = front
+        let state = computeState(for: app.processIdentifier)
+        if !force && state == lastState { return }
+        lastState = state
 
-        guard let wid = front else {
+        guard let anchor = state.anchor else {
             // Active app has no visible window (e.g. clicked the desktop) → don't dim.
-            overlays.forEach { $0.orderOut(nil) }
+            overlays.forEach { $0.window.orderOut(nil) }
             return
         }
-        for o in overlays {
-            o.order(.below, relativeTo: Int(wid))
+        for (i, o) in overlays.enumerated() {
+            if state.hiddenScreens.contains(i) {
+                o.window.orderOut(nil)
+            } else {
+                o.window.order(.below, relativeTo: Int(anchor))
+            }
         }
     }
 
-    /// Topmost on-screen, normal-level window owned by `pid`.
-    private func frontWindowID(of pid: pid_t) -> CGWindowID? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return nil }
-        for info in list {   // ordered front-to-back
-            guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
-                  (info[kCGWindowLayer as String] as? Int) == 0,
-                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-                  let b = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  (b["Width"] ?? 0) > 40, (b["Height"] ?? 0) > 40,
-                  let num = info[kCGWindowNumber as String] as? CGWindowID
-            else { continue }
-            return num
+    private struct WinInfo { let id: CGWindowID; let pid: pid_t; let bounds: CGRect }
+
+    private func computeState(for pid: pid_t) -> State {
+        guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                   kCGNullWindowID) as? [[String: Any]] else {
+            return State(anchor: nil, hiddenScreens: [])
         }
-        return nil
+        // Normal-level, visible windows, ordered front-to-back (our own overlays excluded).
+        let wins: [WinInfo] = raw.compactMap { info in
+            guard (info[kCGWindowLayer as String] as? Int) == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let p = info[kCGWindowOwnerPID as String] as? pid_t, p != myPID,
+                  let num = info[kCGWindowNumber as String] as? CGWindowID,
+                  let bd = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bd)
+            else { return nil }
+            return WinInfo(id: num, pid: p, bounds: rect)
+        }
+
+        // Front-most real window of the active app.
+        guard var idx = wins.firstIndex(where: { $0.pid == pid && $0.bounds.width > 40 && $0.bounds.height > 40 }) else {
+            return State(anchor: nil, hiddenScreens: [])
+        }
+        // Walk down through windows of the same app that enclose it (full-screen toolbar strip,
+        // sheets, child windows) so the overlay goes below the whole window, not between its parts.
+        while idx + 1 < wins.count,
+              wins[idx + 1].pid == pid,
+              wins[idx + 1].bounds.insetBy(dx: -2, dy: -2).contains(wins[idx].bounds) {
+            idx += 1
+        }
+
+        // A screen fully covered by an active-app window is a full-screen Space → leave it alone.
+        var hidden = Set<Int>()
+        for (i, o) in overlays.enumerated() {
+            let covered = wins.contains { w in
+                w.pid == pid && w.bounds.insetBy(dx: -2, dy: -2).contains(o.cgFrame)
+            }
+            if covered { hidden.insert(i) }
+        }
+        return State(anchor: wins[idx].id, hiddenScreens: hidden)
     }
 }
 
