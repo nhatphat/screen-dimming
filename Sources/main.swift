@@ -3,7 +3,8 @@
 // How it works: one borderless, click-through, semi-transparent black window per
 // screen, kept at the normal window level and re-ordered so it sits *directly
 // below* the frontmost window of the active app. Everything beneath it looks dimmed.
-// Uses CGWindowList (no Accessibility / Screen Recording permission needed).
+// Uses CGWindowList + the WindowServer Spaces API (no Accessibility / Screen Recording
+// permission needed).
 
 import AppKit
 import ServiceManagement
@@ -24,6 +25,58 @@ enum Settings {
     static var opacity: Double {
         get { d.object(forKey: "opacity") as? Double ?? 0.5 }
         set { d.set(min(max(newValue, 0), maxOpacity), forKey: "opacity") }
+    }
+}
+
+// MARK: - Spaces (private SkyLight API, the same one Hammerspoon's hs.spaces and yabai use)
+
+/// Which Space each display is showing, and which Spaces a window lives on.
+/// Resolved at runtime with dlsym; if anything is missing, `available` is false and the
+/// dimmer falls back to window-geometry heuristics.
+enum Spaces {
+    private typealias MainConnFn = @convention(c) () -> Int32
+    private typealias CopyDisplaySpacesFn = @convention(c) (Int32) -> Unmanaged<CFArray>?
+    private typealias CopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    private static let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static func sym<T>(_ names: [String], _: T.Type) -> T? {
+        for n in names { if let p = dlsym(handle, n) { return unsafeBitCast(p, to: T.self) } }
+        return nil
+    }
+    private static let mainConnection = sym(["SLSMainConnectionID", "CGSMainConnectionID"], MainConnFn.self)
+    private static let copyDisplaySpaces = sym(["SLSCopyManagedDisplaySpaces", "CGSCopyManagedDisplaySpaces"], CopyDisplaySpacesFn.self)
+    private static let copySpacesForWindows = sym(["SLSCopySpacesForWindows", "CGSCopySpacesForWindows"], CopySpacesForWindowsFn.self)
+    private static let cid: Int32? = mainConnection?()
+
+    static var available: Bool { cid != nil && copyDisplaySpaces != nil && copySpacesForWindows != nil }
+
+    struct DisplaySpace { let displayUUID: String; let currentSpace: UInt64; let isFullScreen: Bool }
+
+    /// Current Space of every display ("Displays have separate Spaces" off → one entry, "Main").
+    static func current() -> [DisplaySpace]? {
+        guard let cid, let copyDisplaySpaces,
+              let arr = copyDisplaySpaces(cid)?.takeRetainedValue() as? [[String: Any]] else { return nil }
+        return arr.compactMap { d in
+            guard let uuid = d["Display Identifier"] as? String,
+                  let cur = d["Current Space"] as? [String: Any],
+                  let id = (cur["ManagedSpaceID"] as? NSNumber)?.uint64Value else { return nil }
+            let type = (cur["type"] as? NSNumber)?.intValue ?? 0
+            return DisplaySpace(displayUUID: uuid, currentSpace: id, isFullScreen: type == 4)
+        }
+    }
+
+    /// Spaces the window is on (empty if unknown).
+    static func spaces(of window: CGWindowID) -> Set<UInt64> {
+        guard let cid, let copySpacesForWindows,
+              let arr = copySpacesForWindows(cid, 0x7, [NSNumber(value: window)] as CFArray)?
+                .takeRetainedValue() as? [NSNumber] else { return [] }
+        return Set(arr.map(\.uint64Value))
+    }
+
+    static func uuid(of screen: NSScreen) -> String? {
+        guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let u = CGDisplayCreateUUIDFromDisplayID(n.uint32Value)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, u) as String
     }
 }
 
@@ -61,7 +114,7 @@ final class Dimmer {
         var currentAnchorVisible: Bool // is the window we're anchored to still on screen?
     }
 
-    private var overlays: [(window: OverlayWindow, cgFrame: CGRect)] = []
+    private var overlays: [(window: OverlayWindow, cgFrame: CGRect, uuid: String?)] = []
     private var timer: Timer?
     private var lastState: State?
     private var currentAnchor: CGWindowID?   // window the overlays are ordered below right now
@@ -122,7 +175,7 @@ final class Dimmer {
             // CGWindowList uses top-left origin coordinates relative to the primary screen.
             let f = screen.frame
             let cg = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
-            return (w, cg)
+            return (w, cg, Spaces.uuid(of: screen))
         }
         lastState = nil
         currentAnchor = nil
@@ -183,19 +236,34 @@ final class Dimmer {
             return WinInfo(id: num, pid: p, bounds: rect)
         }
 
-        let currentVisible = currentAnchor.map { a in wins.contains { $0.id == a } } ?? false
+        // Spaces currently shown on the displays. A window counts only if it lives on one of
+        // them — CGWindowList can keep reporting windows of the Space we just left as on screen.
+        let displaySpaces = Spaces.available ? Spaces.current() : nil
+        let currentSpaces = Set(displaySpaces?.map(\.currentSpace) ?? [])
+        func onCurrentSpace(_ id: CGWindowID) -> Bool {
+            guard displaySpaces != nil else { return true }
+            let sp = Spaces.spaces(of: id)
+            return sp.isEmpty || !sp.isDisjoint(with: currentSpaces)
+        }
 
-        // A screen fully covered by any window is a full-screen Space → leave it alone.
-        // (Checked for every app: after Mission Control / Space switches the "active app"
-        // can still be the one from the previous Space.)
+        let currentVisible = currentAnchor.map { a in wins.contains { $0.id == a } && onCurrentSpace(a) } ?? false
+
+        // Screens showing a full-screen Space are left alone, whatever app macOS reports as active.
         var hidden = Set<Int>()
-        for (i, o) in overlays.enumerated()
-        where wins.contains(where: { $0.bounds.insetBy(dx: -2, dy: -2).contains(o.cgFrame) }) {
-            hidden.insert(i)
+        for (i, o) in overlays.enumerated() {
+            if let displaySpaces {
+                let ds = displaySpaces.first { $0.displayUUID.caseInsensitiveCompare(o.uuid ?? "") == .orderedSame }
+                    ?? (displaySpaces.count == 1 ? displaySpaces[0] : nil)
+                if ds?.isFullScreen == true { hidden.insert(i) }
+            } else if wins.contains(where: { $0.bounds.insetBy(dx: -2, dy: -2).contains(o.cgFrame) }) {
+                hidden.insert(i)   // fallback: a window covers the whole screen
+            }
         }
 
         // Front-most real window of the active app.
-        guard var idx = wins.firstIndex(where: { $0.pid == pid && $0.bounds.width > 40 && $0.bounds.height > 40 }) else {
+        guard var idx = wins.firstIndex(where: {
+            $0.pid == pid && $0.bounds.width > 40 && $0.bounds.height > 40 && onCurrentSpace($0.id)
+        }) else {
             return State(anchor: nil, hiddenScreens: hidden, currentAnchorVisible: currentVisible)
         }
         // Walk down through windows of the same app that enclose it (full-screen toolbar strip,
