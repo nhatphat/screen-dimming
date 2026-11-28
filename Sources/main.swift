@@ -130,6 +130,9 @@ final class Dimmer {
         if !force && state == lastState { return }
         lastState = state
 
+        // Full-screen Spaces are never dimmed, whatever app macOS reports as active.
+        for i in state.hiddenScreens { overlays[i].window.orderOut(nil) }
+
         guard let anchor = state.anchor else {
             // Finder with no window = the desktop was clicked → don't dim.
             // Other window-less apps (Raycast, Spotlight, menu-bar popovers…) → keep the
@@ -139,12 +142,8 @@ final class Dimmer {
             }
             return
         }
-        for (i, o) in overlays.enumerated() {
-            if state.hiddenScreens.contains(i) {
-                o.window.orderOut(nil)
-            } else {
-                o.window.order(.below, relativeTo: Int(anchor))
-            }
+        for (i, o) in overlays.enumerated() where !state.hiddenScreens.contains(i) {
+            o.window.order(.below, relativeTo: Int(anchor))
         }
     }
 
@@ -167,9 +166,18 @@ final class Dimmer {
             return WinInfo(id: num, pid: p, bounds: rect)
         }
 
+        // A screen fully covered by any window is a full-screen Space → leave it alone.
+        // (Checked for every app: after Mission Control / Space switches the "active app"
+        // can still be the one from the previous Space.)
+        var hidden = Set<Int>()
+        for (i, o) in overlays.enumerated()
+        where wins.contains(where: { $0.bounds.insetBy(dx: -2, dy: -2).contains(o.cgFrame) }) {
+            hidden.insert(i)
+        }
+
         // Front-most real window of the active app.
         guard var idx = wins.firstIndex(where: { $0.pid == pid && $0.bounds.width > 40 && $0.bounds.height > 40 }) else {
-            return State(anchor: nil, hiddenScreens: [])
+            return State(anchor: nil, hiddenScreens: hidden)
         }
         // Walk down through windows of the same app that enclose it (full-screen toolbar strip,
         // sheets, child windows) so the overlay goes below the whole window, not between its parts.
@@ -177,15 +185,6 @@ final class Dimmer {
               wins[idx + 1].pid == pid,
               wins[idx + 1].bounds.insetBy(dx: -2, dy: -2).contains(wins[idx].bounds) {
             idx += 1
-        }
-
-        // A screen fully covered by an active-app window is a full-screen Space → leave it alone.
-        var hidden = Set<Int>()
-        for (i, o) in overlays.enumerated() {
-            let covered = wins.contains { w in
-                w.pid == pid && w.bounds.insetBy(dx: -2, dy: -2).contains(o.cgFrame)
-            }
-            if covered { hidden.insert(i) }
         }
         return State(anchor: wins[idx].id, hiddenScreens: hidden)
     }
